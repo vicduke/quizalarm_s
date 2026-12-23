@@ -14,6 +14,9 @@ class Settings:
     # This server's public address (no trailing slash), for the page
     # Paystack sends people back to after paying.
     public_url: str = ""
+    # The website people pay on (no trailing slash). Paystack sends card
+    # payers back to its "paid.html" page. Empty = back to this server.
+    site_url: str = ""
     # The mailbox that sends the owner's emails (SMTP). Empty = not set up.
     smtp_host: str = ""
     smtp_port: int = 587
@@ -39,6 +42,7 @@ class Settings:
             secret_key=need("SUPABASE_SECRET_KEY"),
             paystack_key=os.environ.get("PAYSTACK_SECRET_KEY", "").strip(),
             public_url=os.environ.get("PUBLIC_URL", "").strip().rstrip("/"),
+            site_url=os.environ.get("SITE_URL", "").strip().rstrip("/"),
             smtp_host=os.environ.get("SMTP_HOST", "").strip(),
             smtp_port=int(os.environ.get("SMTP_PORT", "").strip() or 587),
             smtp_user=os.environ.get("SMTP_USER", "").strip(),

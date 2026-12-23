@@ -6,7 +6,7 @@
     POST /v1/ai/generate    write new questions on a subject
     POST /v1/ai/feedback    explain an answer to the student
     POST /v1/ai/grade       is this typed answer right (not limited per day)
-    /v1/pay/...             buying premium (see payments.py)
+    /v1/pay/...             buying premium on the website (see payments.py)
 
 Every /v1 call needs "Authorization: Bearer <the user's Supabase token>".
 Run: uvicorn app.main:app
@@ -83,6 +83,7 @@ def create_app(settings: Settings | None = None, http: httpx.AsyncClient | None 
         app.state.settings = settings or Settings.from_env()
         app.state.store = Store(app.state.settings, app.state.http)
         app.state.recent = defaultdict(deque)  # user id -> times of recent calls
+        app.state.pay_sessions = payments.PaySessions()
         app.state.mailer = mailer or SmtpMailer(app.state.settings)
         app.state.mail_tasks = set()  # emails still being sent
         yield
@@ -125,8 +126,18 @@ def create_app(settings: Settings | None = None, http: httpx.AsyncClient | None 
         calls.append(now)
         return user
 
+    async def pay_user(request: Request, authorization: str = Header("")) -> User:
+        """For the pay endpoints only: the website's payment session is
+        accepted as well as the app's sign-in."""
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            held = request.app.state.pay_sessions.user_for(token)
+            if held is not None:
+                return held
+        return await current_user(request, authorization)
+
     Caller = Annotated[User, Depends(current_user)]
-    app.include_router(payments.build_router(Depends(current_user)))
+    app.include_router(payments.build_router(Depends(current_user), Depends(pay_user)))
     app.include_router(build_mail_router(
         Depends(current_user), **({} if mail_gap is None else {"gap_seconds": mail_gap})))
 

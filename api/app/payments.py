@@ -26,6 +26,8 @@ import hmac
 import json
 import logging
 import re
+import secrets
+import time
 import uuid
 
 import httpx
@@ -41,6 +43,61 @@ log = logging.getLogger("brainwake.pay")
 PAYSTACK = "https://api.paystack.co"
 PERIODS = {"month": 30, "year": 365}  # period -> days
 
+CODE_SECONDS = 120        # a one-time code from the app works this long
+SESSION_SECONDS = 30 * 60  # a payment session on the website lasts this long
+MAX_HELD = 5000           # codes and sessions kept at once (a safety cap)
+
+
+class PaySessions:
+    """The hand-over from the app to the website, kept in memory.
+
+    The app asks for a ONE-TIME CODE (works once, for two minutes) and opens
+    the website with it. The website trades it for a PAYMENT SESSION: a
+    token that is good for the pay endpoints only, never for the AI or
+    anything else, and lasts half an hour. Neither holds the user's real
+    sign-in. Nothing is written to disk: a restart just means asking again.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._codes: dict[str, tuple[float, User]] = {}
+        self._sessions: dict[str, tuple[float, User]] = {}
+
+    def _prune(self) -> None:
+        now = self._clock()
+        for held in (self._codes, self._sessions):
+            for key in [k for k, (until, _) in held.items() if until <= now]:
+                del held[key]
+            while len(held) >= MAX_HELD:
+                del held[next(iter(held))]
+
+    @staticmethod
+    def _key(secret: str) -> str:
+        # Only a hash is kept, so a memory dump holds nothing usable.
+        return hashlib.sha256(secret.encode()).hexdigest()
+
+    def issue_code(self, user: User) -> str:
+        self._prune()
+        code = secrets.token_urlsafe(32)
+        self._codes[self._key(code)] = (self._clock() + CODE_SECONDS, user)
+        return code
+
+    def redeem(self, code: str) -> str | None:
+        """Trades a code for a payment session. A code works only once."""
+        self._prune()
+        held = self._codes.pop(self._key(code.strip()), None)
+        if held is None or held[0] <= self._clock():
+            return None
+        token = secrets.token_urlsafe(32)
+        self._sessions[self._key(token)] = (self._clock() + SESSION_SECONDS, held[1])
+        return token
+
+    def user_for(self, token: str) -> User | None:
+        held = self._sessions.get(self._key(token.strip()))
+        if held is None or held[0] <= self._clock():
+            return None
+        return held[1]
+
 
 class QuoteRequest(BaseModel):
     tier: str = Field(max_length=40)
@@ -51,6 +108,10 @@ class QuoteRequest(BaseModel):
 class StartRequest(QuoteRequest):
     method: str = Field("card", max_length=10)   # "mpesa" or "card"
     phone: str = Field("", max_length=20)        # for M-Pesa
+
+
+class RedeemRequest(BaseModel):
+    code: str = Field(max_length=200)
 
 
 PAID_PAGE = """<!doctype html>
@@ -116,7 +177,11 @@ async def offer(store: Store, settings: Settings) -> dict:
     }
 
 
-def build_router(current_user) -> APIRouter:
+def build_router(current_user, pay_user=None) -> APIRouter:
+    """[current_user] is the app's own sign-in. [pay_user] also accepts the
+    payment session the website holds; it is used for the pay endpoints
+    only (it defaults to [current_user])."""
+    pay_user = pay_user or current_user
     router = APIRouter()
 
     async def paystack(request: Request, method: str, path: str, **kwargs) -> dict:
@@ -167,13 +232,29 @@ def build_router(current_user) -> APIRouter:
     async def paid():
         return PAID_PAGE
 
+    @router.post("/v1/pay/handoff")
+    async def handoff(request: Request, user: User = current_user):
+        """The app asks for a one-time code to open the payment website with.
+        Needs the app's real sign-in: a payment session cannot make more."""
+        code = request.app.state.pay_sessions.issue_code(user)
+        return {"code": code, "expires_in": CODE_SECONDS}
+
+    @router.post("/v1/pay/redeem")
+    async def redeem(body: RedeemRequest, request: Request):
+        """The website trades the code for a payment session. No sign-in: the
+        code is the proof, long enough to be unguessable, and works once."""
+        token = request.app.state.pay_sessions.redeem(body.code)
+        if token is None:
+            raise HTTPException(401, "This payment link has expired. Open it again from the app.")
+        return {"session": token, "expires_in": SESSION_SECONDS}
+
     @router.get("/v1/pay/plans")
-    async def plans(request: Request, user: User = current_user):
+    async def plans(request: Request, user: User = pay_user):
         store: Store = request.app.state.store
         return {**await offer(store, request.app.state.settings), **await store.plan_of(user.id)}
 
     @router.post("/v1/pay/quote")
-    async def quote(body: QuoteRequest, request: Request, user: User = current_user):
+    async def quote(body: QuoteRequest, request: Request, user: User = pay_user):
         q = await priced(request.app.state.store, body)
         return {
             "price": q["price"], "full_price": q["full_price"], "percent_off": q["percent_off"],
@@ -181,7 +262,7 @@ def build_router(current_user) -> APIRouter:
         }
 
     @router.post("/v1/pay/start")
-    async def start(body: StartRequest, request: Request, user: User = current_user):
+    async def start(body: StartRequest, request: Request, user: User = pay_user):
         store: Store = request.app.state.store
         settings: Settings = request.app.state.settings
         selling = await offer(store, settings)
@@ -229,11 +310,14 @@ def build_router(current_user) -> APIRouter:
                 "message": f"Check your phone ({phone}) and enter your M-Pesa PIN.",
             }
 
+        # Card payers come back to the website when it is set, else here.
+        back = f"{settings.site_url}/paid.html" if settings.site_url else (
+            f"{settings.public_url}/paid" if settings.public_url else "")
         page = await paystack(request, "POST", "/transaction/initialize", json={
             "email": user.email, "amount": amount, "currency": q["currency"],
             "reference": reference, "channels": ["card"],
             "metadata": {"tier": q["tier"], "period": q["period"]},
-            **({"callback_url": f"{settings.public_url}/paid"} if settings.public_url else {}),
+            **({"callback_url": back} if back else {}),
         })
         url = page.get("authorization_url")
         if not url:
@@ -241,11 +325,11 @@ def build_router(current_user) -> APIRouter:
         return {
             "reference": reference, "status": "pending", "url": url,
             # The app closes the card page when it reaches this address.
-            "done_url": f"{settings.public_url}/paid" if settings.public_url else "",
+            "done_url": back,
         }
 
     @router.get("/v1/pay/verify")
-    async def verify(reference: str, request: Request, user: User = current_user):
+    async def verify(reference: str, request: Request, user: User = pay_user):
         store: Store = request.app.state.store
         payment = await store.payment(reference, user.id)
         if payment is None:

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="brand/favicon.png">
+  <title>Upgrade - Brain O' Clock</title>
+  <style>
+    :root { --bg: #f7f6f2; --card: #ffffff; --ink: #1c1b22; --muted: #5d5b68; --line: #e4e2da; --accent: #1f4fd1; --on: #ffffff; --bad: #b3261e; --good: #1b7a43; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #0b0c10; --card: #15171d; --ink: #f1f0f5; --muted: #a9a7b6; --line: #2a2c36; --accent: #8ab4f8; --on: #0b0c10; --bad: #f2b8b5; --good: #7fd6a0; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: start center; background: var(--bg); color: var(--ink);
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { padding: 28px 16px 48px; width: 100%; max-width: 480px; }
+    header { text-align: center; }
+    h1 { font-size: 24px; line-height: 1.2; margin: 10px 0 4px; }
+    h2 { font-size: 14px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 22px 0 8px; }
+    p { margin: 0 0 12px; color: var(--muted); }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 20px 18px; margin-top: 16px; }
+    label.opt { display: flex; gap: 12px; align-items: center; border: 1px solid var(--line); border-radius: 13px; padding: 12px 14px;
+      margin-bottom: 8px; cursor: pointer; }
+    label.opt:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    label.opt input { accent-color: var(--accent); }
+    label.opt .grow { flex: 1; }
+    label.opt .price { font-weight: 700; white-space: nowrap; }
+    .sub { font-size: 14px; color: var(--muted); display: block; }
+    input[type=text], input[type=tel] { width: 100%; padding: 13px 14px; border-radius: 12px; border: 1px solid var(--line);
+      background: var(--bg); color: var(--ink); font: inherit; }
+    .row { display: flex; gap: 8px; }
+    .row input { flex: 1; min-width: 0; }
+    button { padding: 13px 18px; border-radius: 12px; border: 0; font: inherit; font-weight: 700; background: var(--accent);
+      color: var(--on); cursor: pointer; }
+    button.wide { width: 100%; margin-top: 18px; padding: 15px 18px; }
+    button.ghost { background: none; color: var(--accent); border: 1px solid var(--line); }
+    button:disabled { opacity: .55; cursor: default; }
+    .msg { margin: 10px 0 0; font-size: 14px; }
+    .bad { color: var(--bad); } .good { color: var(--good); }
+    .total { display: flex; justify-content: space-between; font-weight: 700; margin-top: 16px; font-size: 18px; }
+    .center { text-align: center; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="brand/mark.png" alt="" width="72" height="72">
+    <h1>Upgrade Brain O' Clock</h1>
+    <p id="who"></p>
+  </header>
+  <div class="card" id="box"><p class="center">One moment...</p></div>
+</main>
+<script src="soma/config.js"></script>
+<script>
+// Paying for a plan, opened from the app. The app hands over a one-time
+// code in the address (after the "#", so it is never sent to any server);
+// this page trades it for a payment session that is good for buying only,
+// and keeps it in memory, not on the device. Card numbers and M-Pesa PINs
+// are never typed here: card payers go to Paystack's own page and M-Pesa
+// payers approve on their phone. The price is set by the server; this
+// page only says which plan was chosen.
+(function () {
+  var config = window.BRAINWAKE_CONFIG || {};
+  var API = (config.apiUrl || '').replace(/\/$/, '');
+  var box = document.getElementById('box');
+  var who = document.getElementById('who');
+  var session = '';
+  var offer = null;
+  var choice = null;     // { tier, period, price }
+  var quote = null;      // the server's price with the code applied
+  var method = '';
+
+  function el(tag, cls, text) {
+    var x = document.createElement(tag);
+    if (cls) x.className = cls;
+    if (text !== undefined) x.textContent = text;
+    return x;
+  }
+  function clear() { box.textContent = ''; }
+  function money(n, cur) {
+    return cur + ' ' + Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+  function day(iso) {
+    var d = new Date(iso);
+    return isNaN(d) ? '' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+  function planLabel(p) {
+    if (!p.premium) return 'You are on the free plan.';
+    var name = p.tier_name || 'Premium';
+    return p.expires ? 'You are on ' + name + ' until ' + day(p.expires) + '. Paying again adds more days.' : 'You are on ' + name + '.';
+  }
+
+  function call(method, path, body) {
+    var headers = { 'Content-Type': 'application/json' };
+    if (session) headers.Authorization = 'Bearer ' + session;
+    return fetch(API + path, { method: method, headers: headers, body: body ? JSON.stringify(body) : undefined })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            var e = new Error(typeof data.detail === 'string' ? data.detail : 'The server answered ' + res.status + '. Try again later.');
+            e.status = res.status;
+            throw e;
+          }
+          return data;
+        });
+      }, function () { throw new Error('Could not reach the server. Check your connection and try again.'); });
+  }
+
+  function stop(title, text) {
+    clear();
+    var c = el('div', 'center');
+    c.appendChild(el('h1', '', title));
+    c.appendChild(el('p', '', text));
+    box.appendChild(c);
+  }
+
+  function done(status) {
+    clear();
+    var c = el('div', 'center');
+    c.appendChild(el('h1', '', 'Payment received'));
+    c.appendChild(el('p', '', planLabel(status)));
+    c.appendChild(el('p', '', 'Switch back to the Brain O\' Clock app. Your plan is already updating there.'));
+    box.appendChild(c);
+  }
+
+  // ---------------------------------------------------------- the shop
+  function render() {
+    clear();
+    who.textContent = planLabel(offer);
+
+    box.appendChild(el('h2', '', 'Choose a plan'));
+    // Start on what the app was showing, if that is on sale; else the first.
+    var wanted = offer.tiers.some(function (t) {
+      return t.id === wantTier && t.options.some(function (o) { return o.period === wantPeriod; });
+    });
+    var first = true;
+    offer.tiers.forEach(function (tier) {
+      tier.options.forEach(function (o) {
+        var label = el('label', 'opt');
+        var input = el('input');
+        input.type = 'radio'; input.name = 'plan';
+        input.checked = wanted ? (tier.id === wantTier && o.period === wantPeriod) : (!choice && first);
+        input.onchange = function () { choice = { tier: tier.id, period: o.period, price: o.price }; quote = null; refreshTotal(true); };
+        if (input.checked) choice = { tier: tier.id, period: o.period, price: o.price };
+        first = false;
+        var grow = el('span', 'grow');
+        grow.appendChild(document.createTextNode(tier.name + ' - ' + (o.period === 'year' ? '1 year' : '1 month')));
+        if (tier.description) grow.appendChild(el('span', 'sub', tier.description));
+        label.appendChild(input); label.appendChild(grow);
+        label.appendChild(el('span', 'price', money(o.price, offer.currency)));
+        box.appendChild(label);
+      });
+    });
+
+    box.appendChild(el('h2', '', 'Discount code'));
+    var row = el('div', 'row');
+    var code = el('input'); code.type = 'text'; code.placeholder = 'Optional'; code.autocomplete = 'off';
+    code.setAttribute('autocapitalize', 'characters');
+    var apply = el('button', 'ghost', 'Apply');
+    row.appendChild(code); row.appendChild(apply);
+    box.appendChild(row);
+    var codeMsg = el('p', 'msg'); box.appendChild(codeMsg);
+    code.oninput = function () { quote = null; codeMsg.textContent = ''; refreshTotal(false); };
+    apply.onclick = function () { refreshTotal(true); };
+
+    box.appendChild(el('h2', '', 'Pay with'));
+    var methods = offer.methods || [];
+    method = methods.indexOf('mpesa') >= 0 ? 'mpesa' : (methods[0] || '');
+    var phone = el('input'); phone.type = 'tel'; phone.placeholder = 'M-Pesa number, e.g. 0712 345 678';
+    phone.autocomplete = 'tel';
+    var phoneBox = el('div'); phoneBox.appendChild(phone);
+    methods.forEach(function (m) {
+      var label = el('label', 'opt');
+      var input = el('input'); input.type = 'radio'; input.name = 'method'; input.checked = m === method;
+      input.onchange = function () { method = m; phoneBox.classList.toggle('hidden', m !== 'mpesa'); };
+      var grow = el('span', 'grow', m === 'mpesa' ? 'M-Pesa' : 'Card');
+      grow.appendChild(el('span', 'sub', m === 'mpesa' ? 'A prompt arrives on your phone' : 'You will enter your card on Paystack\'s secure page'));
+      label.appendChild(input); label.appendChild(grow); box.appendChild(label);
+    });
+    phoneBox.classList.toggle('hidden', method !== 'mpesa');
+    box.appendChild(phoneBox);
+
+    var total = el('div', 'total'); box.appendChild(total);
+    var pay = el('button', 'wide', 'Pay'); box.appendChild(pay);
+    var msg = el('p', 'msg'); box.appendChild(msg);
+
+    function refreshTotal(ask) {
+      var codeText = code.value.trim().toUpperCase();
+      total.textContent = '';
+      var left = el('span', '', 'Total');
+      var shown = quote ? quote.price : choice.price;
+      total.appendChild(left);
+      total.appendChild(el('span', '', money(shown, offer.currency)));
+      if (!ask || !codeText) { if (!codeText) codeMsg.textContent = ''; return; }
+      apply.disabled = true;
+      call('POST', '/v1/pay/quote', { tier: choice.tier, period: choice.period, code: codeText })
+        .then(function (q) {
+          quote = q;
+          if (q.code) { codeMsg.className = 'msg good'; codeMsg.textContent = q.percent_off + '% off applied.'; }
+          else { codeMsg.className = 'msg bad'; codeMsg.textContent = q.code_message || 'That code is not valid.'; }
+          total.textContent = '';
+          total.appendChild(el('span', '', 'Total'));
+          total.appendChild(el('span', '', money(q.price, offer.currency)));
+        })
+        .catch(function (e) { codeMsg.className = 'msg bad'; codeMsg.textContent = e.message; })
+        .then(function () { apply.disabled = false; });
+    }
+    refreshTotal(false);
+
+    pay.onclick = function () {
+      msg.className = 'msg'; msg.textContent = '';
+      if (!method) { msg.className = 'msg bad'; msg.textContent = 'No way to pay is available right now.'; return; }
+      if (method === 'mpesa' && !phone.value.trim()) { msg.className = 'msg bad'; msg.textContent = 'Enter your M-Pesa number.'; return; }
+      pay.disabled = true; pay.textContent = 'One moment...';
+      call('POST', '/v1/pay/start', {
+        tier: choice.tier, period: choice.period, code: code.value.trim().toUpperCase(),
+        method: method, phone: method === 'mpesa' ? phone.value.trim() : ''
+      }).then(function (r) {
+        if (r.status === 'paid') return done(r);
+        if (r.url) { location.href = r.url; return; }       // card: Paystack's own page
+        waitForMpesa(r.reference, r.message);
+      }).catch(function (e) {
+        if (e.status === 401) return stop('This page has timed out', 'Open it again from the app to continue.');
+        pay.disabled = false; pay.textContent = 'Pay';
+        msg.className = 'msg bad'; msg.textContent = e.message;
+      });
+    };
+  }
+
+  // After an M-Pesa prompt: ask the server every few seconds until the
+  // payment is confirmed or declined, for up to about three minutes.
+  function waitForMpesa(reference, text) {
+    clear();
+    var c = el('div', 'center');
+    c.appendChild(el('h1', '', 'Check your phone'));
+    c.appendChild(el('p', '', text || 'Enter your M-Pesa PIN to approve the payment.'));
+    var status = el('p', 'msg', 'Waiting for confirmation...');
+    c.appendChild(status);
+    box.appendChild(c);
+    var tries = 0;
+    (function poll() {
+      tries++;
+      call('GET', '/v1/pay/verify?reference=' + encodeURIComponent(reference)).then(function (r) {
+        if (r.status === 'paid') return done(r);
+        if (r.status === 'failed') {
+          status.className = 'msg bad';
+          status.textContent = 'The payment was declined or cancelled. Nothing was charged. Reload this page to try again.';
+          return;
+        }
+        if (tries >= 60) {
+          status.textContent = 'Still waiting. If you approved the payment, your plan will update in the app shortly.';
+          return;
+        }
+        setTimeout(poll, 3000);
+      }).catch(function (e) {
+        if (e.status === 401 || e.status === 404) { status.className = 'msg bad'; status.textContent = e.message; return; }
+        if (tries >= 60) { status.textContent = 'Could not confirm. If you approved the payment, your plan will update in the app shortly.'; return; }
+        setTimeout(poll, 3000);
+      });
+    })();
+  }
+
+  // ---------------------------------------------------------- start up
+  var hash = new URLSearchParams(location.hash.slice(1));
+  var code = hash.get('code') || '';
+  var wantTier = hash.get('tier') || '';
+  var wantPeriod = hash.get('period') || '';
+  // Take the code out of the address at once (history, bookmarks, shares).
+  history.replaceState(null, '', location.pathname);
+
+  if (!API) { stop('Not set up', 'This page has no server address yet.'); return; }
+  if (!code) { stop('Open this from the app', 'Tap Upgrade in the Brain O\' Clock app and it will bring you here.'); return; }
+
+  call('POST', '/v1/pay/redeem', { code: code })
+    .then(function (r) { session = r.session; return call('GET', '/v1/pay/plans'); })
+    .then(function (data) {
+      offer = data;
+      if (!offer.enabled || !offer.tiers.length) {
+        who.textContent = planLabel(offer);
+        return stop('Plans are not on sale yet', 'Buying is switched off for now. Please check again later.');
+      }
+      render();
+    })
+    .catch(function (e) { stop('Could not open this page', e.message); });
+})();
+</script>
+</body>
+</html>

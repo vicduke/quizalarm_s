@@ -275,3 +275,82 @@ def test_phone_numbers_as_people_type_them():
 
 def test_the_thank_you_page(client):
     assert "Go back to the app" in client.get("/paid").text
+
+
+# ---- paying on the website: the one-time hand-over from the app
+
+def handoff(client, token="good"):
+    response = client.post("/v1/pay/handoff", headers=auth(token))
+    assert response.status_code == 200, response.text
+    return response.json()["code"]
+
+
+def session_for(client, code):
+    response = client.post("/v1/pay/redeem", json={"code": code})
+    assert response.status_code == 200, response.text
+    return response.json()["session"]
+
+
+def test_a_code_from_the_app_buys_a_session_for_the_website(client, shop):
+    session = session_for(client, handoff(client))
+    plans = client.get("/v1/pay/plans", headers=auth(session))
+    assert plans.status_code == 200 and plans.json()["tiers"]
+    started = client.post("/v1/pay/start", headers=auth(session), json={**PRO_MONTH, "method": "mpesa", "phone": "0712345678"})
+    assert started.status_code == 200, started.text
+    # The payment belongs to the person who opened the website from the app.
+    assert shop.payments[0]["user_id"] == "user-1"
+
+
+def test_a_code_works_once(client):
+    code = handoff(client)
+    session_for(client, code)
+    assert client.post("/v1/pay/redeem", json={"code": code}).status_code == 401
+
+
+def test_a_code_expires(client):
+    code = handoff(client)
+    client.app.state.pay_sessions._clock = lambda: 10_000_000.0
+    assert client.post("/v1/pay/redeem", json={"code": code}).status_code == 401
+
+
+def test_a_session_expires(client):
+    session = session_for(client, handoff(client))
+    client.app.state.pay_sessions._clock = lambda: 10_000_000.0
+    assert client.get("/v1/pay/plans", headers=auth(session)).status_code == 401
+
+
+def test_a_guessed_code_or_session_gets_nothing(client):
+    assert client.post("/v1/pay/redeem", json={"code": "guess"}).status_code == 401
+    assert client.get("/v1/pay/plans", headers=auth("guess")).status_code == 401
+
+
+def test_a_session_is_for_paying_only(client):
+    session = session_for(client, handoff(client))
+    # Not the AI, and it cannot make more codes (so it cannot be extended).
+    assert client.get("/v1/ai/status", headers=auth(session)).status_code == 401
+    assert client.post("/v1/pay/handoff", headers=auth(session)).status_code == 401
+
+
+def test_a_code_needs_the_apps_own_sign_in(client):
+    assert client.post("/v1/pay/handoff").status_code == 401
+    assert client.post("/v1/pay/handoff", headers=auth("bad")).status_code == 401
+
+
+def test_two_people_get_their_own_sessions(client, shop):
+    one = session_for(client, handoff(client, "good"))
+    other_token = next(t for t, u in shop.tokens.items() if u == "user-2")
+    two = session_for(client, handoff(client, other_token))
+    client.post("/v1/pay/start", headers=auth(two), json={**PRO_MONTH, "method": "mpesa", "phone": "0712345678"})
+    assert shop.payments[0]["user_id"] == "user-2"
+    assert client.get("/v1/pay/plans", headers=auth(one)).status_code == 200
+
+
+def test_card_payers_return_to_the_website_when_it_is_set(shop):
+    settings = Settings("https://db.test", "public-key", "secret-key", paystack_key=SECRET,
+                        public_url="https://api.test/brainwake", site_url="https://brainoclock.onrender.com")
+    http = httpx.AsyncClient(transport=httpx.MockTransport(shop.handle))
+    with TestClient(create_app(settings, http)) as site_client:
+        response = site_client.post("/v1/pay/start", headers=auth(), json={**PRO_MONTH, "method": "card"})
+        assert response.status_code == 200, response.text
+        assert json.loads(shop.paystack_calls[0].content)["callback_url"] == "https://brainoclock.onrender.com/paid.html"
+        assert response.json()["done_url"] == "https://brainoclock.onrender.com/paid.html"
