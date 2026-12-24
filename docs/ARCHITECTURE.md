@@ -97,6 +97,159 @@ Design choices:
 
 Payments are described in [PAYMENTS.md](PAYMENTS.md).
 
+## Arena (Arena tab: Challenge + Squads)
+
+Arena adds one bottom-navigation tab with two inner tabs:
+
+- **Challenge**: paid hosts open live multiplayer rooms; anyone can join
+  by code and play every question (including premium-unit questions).
+- **Squads**: persistent asynchronous friend groups with invite codes,
+  ranked study boards and member-proposed challenges.
+
+### Database and access
+
+- Migrations `0028_arena.sql`, `0029_arena_squads.sql` and
+  `0030_arena_live_rooms.sql` add the Arena tables: rooms (`arena_rooms`,
+  questions, players, answers), squads (`squads`, members, challenges,
+  topics, questions, plays, play answers, notices), blocks and reports.
+- **All Arena tables have RLS enabled and no client policies.** Every read
+  and write goes through the API server's `service_role` key. The SQL
+  functions in `0029`/`0030` take the acting account id explicitly and do
+  each operation in one transaction (create/join/leave, handover, approve,
+  start/answer/finish, notices, blocks, reports; live-room create, join,
+  start, answer, leave and deterministic timeline sync). `anon`/`authenticated`
+  cannot execute them or read the tables.
+- Answers are marked by the server, not trusted from a phone: the API
+  fetches the key through the service-only RPC, grades locally
+  (`arena.py`), and sends only the boolean verdict to the database. The
+  database measures elapsed time and computes points.
+- Only `display_name` is shown. Email addresses, plans and raw answers are
+  never returned in Arena payloads. Members can report/block others; admins
+  review reports with `admin_list_reports()` / `admin_resolve_report()`.
+
+### Scoring and limits (all from `app_config`, not hard-coded in the app)
+
+- Live room: `1000 + round(500 × max(0, 1 − elapsed_ms / (seconds × 1000)))`
+  per correct answer; wrong/unanswered = 0. One-second network grace.
+- Async squad challenge: `1000` per correct answer, elapsed measured by the
+  server while the question is open.
+- Ties share rank (`rank()`, e.g. 1, 1, 3); rows are ordered by score, then
+  time, then display name. `squad_min_answers` hides accuracy/average speed
+  until enough answers exist.
+- Defaults: 10 players per room, 15 live rooms at once, 30-minute lobby and
+  post-game retention, 20 questions max, 5–120 seconds/question, 30 squad
+  members, 10 minimum answers, timezone `Africa/Nairobi`.
+- A room takes 6-character codes from `ACDEFHJKMNPRTUVWXY34679`.
+
+### Premium and play rules
+
+- Hosting a live room checks `account_is_paid()` on **every** create call.
+  A room records whether any selected question is from a paid topic; once
+  created, free members play it as-is, including those questions.
+- A squad challenge uses premium questions only when the squad **owner** has
+  a running plan with `premium_units`; a posted premium challenge remains
+  playable until its deadline if the plan later ends, but no new premium
+  challenge can be posted.
+- Members propose challenges; only the owner can approve/reject, and the
+  owner can post directly. Notices are in-app only (no push). Leaving a
+  squad removes that member's challenge results and notices; when the owner
+  leaves, ownership passes to the earliest remaining member; the last member
+  leaving deletes the squad. Deleting an account does the same handover.
+
+### Anti-leakage
+
+- Arena questions never enter the phone's local question bank or offline
+  download. The API hands out one question at a time, only while that room
+  question is live or that async play is open, and returns the answer key
+  only in the answer response after the server has recorded the reply.
+- Realtime payloads carry identifiers/refresh hints only, never question
+  text or answer keys. Clients fetch state through the signed-in API.
+
+### Realtime and cost
+
+- Clients subscribe to Supabase private Broadcast channels
+  `arena:room:<uuid>`, `arena:squad:<uuid>` and `arena:user:<uuid>`.
+  `arena_realtime_can_read()` authorizes a channel only for a current room
+  member, squad member or the same user; there is no client broadcast
+  policy, so only the server can broadcast.
+- The Supabase Free plan allows 200 peak Realtime connections, 2M messages
+  a month and 100 messages/second. `arena_max_live_rooms = 15` with at most
+  10 players per room bounds live-room connections at roughly 150, leaving
+  headroom. A live question mostly produces 2–3 events per player
+  (question, answer acknowledgement, reveal) and async squads only need
+  occasional notice/board pings, so normal usage stays far under the
+  message quota. Cost is effectively KES 0 on the Free plan (existing API
+  container on the shared Azure VM); if the app grows past the connection
+  or message limits, Supabase Pro is a flat monthly upgrade rather than
+  per-message billing. Check current Supabase pricing before launch.
+- Lazy cleanup (`arena_cleanup()`, plus deadline checks in the API RPCs)
+  expires stale lobbies, live games and challenges and deletes retained
+  rooms so unused data does not accumulate.
+
+### Edge-case designs
+
+- **Room expiry:** a lobby expires after `arena_lobby_minutes` (30); a live
+  game hard-stops at `expires_at`; finished rooms survive for
+  `arena_retention_minutes` (30) and then `arena_cleanup()` deletes them.
+- **Host leaving:** the host can end/cancel the room; a room never runs
+  without a live host process. Finished results remain readable until
+  retention cleanup.
+- **Late joiners:** joins are accepted only while `status = 'lobby'` and
+  before `expires_at`; once `playing`, the join trigger refuses newcomers.
+- **Capacity races:** joining serializes on the room row and reads
+  `arena_room_max_players` from `app_config`, so simultaneous joins cannot
+  exceed the cap and the owner can raise the limit without an app update.
+- **Disconnect/reconnect:** a player stays a member while `left_at` is null
+  and may reconnect, rejoin the private channel and fetch the live
+  question/score; event payloads are refresh hints, never the source of
+  truth. Answers carry a `client_answer_id`, so retries are idempotent.
+- **Slow connections:** timing starts at the server's `question_started_at`
+  (or `question_opened_at` for async) and allows 1 second of network grace;
+  the server still computes elapsed time and points, so a slow client
+  cannot gain time.
+- **Free player leaving a premium room:** `uses_premium` is fixed for the
+  room; leaving sets `left_at`, which immediately ends Realtime channel
+  authorization and API question access. Questions were never written to
+  the phone's local bank; recorded answers remain on the server for the
+  room leaderboard until retention cleanup.
+- **Plan lapse:** posting checks the plan at that moment; an already-open
+  premium challenge keeps working until its deadline. Live rooms check
+  `account_is_paid()` on every create call.
+- **Squad ownership:** deleting or leaving the owner hands ownership to the
+  earliest remaining member; an empty squad is removed.
+
+### Screens and status
+
+- Flutter screens (`quiz_alarm/lib/screens/tabs/arena_tab.dart` and
+  `lib/screens/arena/`): Arena bottom-nav tab with **Challenge** (status
+  gating, host setup using local bank topic/unit metadata only, join by
+  6-character code, lobby, live question with server-synced countdown and
+  reveal-each/end handling, leaderboard, leave) and **Squads**
+  (list/create/join, invite code, members, owner approval/reject, propose
+  or post challenge, week/month/all-time board with "you" row, squad
+  challenge play with one-question-at-a-time delivery, notices, blocks,
+  report and block actions). The client subscribes to private Realtime
+  hints and also polls as a fallback.
+- Arena questions live only in screen state; `ArenaClient` never writes to
+  `QuestionRepository` or SQLite. Tests cover this exclusion.
+- Implemented and tested locally: schema, RLS, Realtime authorization,
+  scoring/timing guards, live-room and squad service RPCs, all Arena API
+  endpoints, Flutter `ArenaClient`/`ArenaRealtime`, Arena UI widget flows,
+  and local-bank exclusion.
+- Verified against the live Supabase project with
+  `tools/arena_live_e2e.py` (53 checks, disposable accounts cleaned up
+  afterwards): password sign-in/JWTs, app_config status and plan gating,
+  live room create/join/start/timed answers/scoring/ranking/reveal-end/
+  leave/cancel, squads/join/blocks/boards/proposals/approval/rejection/
+  notices/async challenge play/premium plan lapse/expiry/handover,
+  reports, display-name privacy (no email leaks), and private Realtime
+  channel authorization plus Broadcast delivery for `arena:user`,
+  `arena:room` and `arena:squad`. The live test sends the Broadcast hints
+  with the service-role test key: the Arena API routes do not yet emit
+  those hints themselves, so screens currently refresh through their
+  polling fallback. The schema, RLS and client subscriptions are ready for
+  a server-side hint broadcaster to be added later.
+
 ## Naming
 
 "Brain O' Clock" is a working name. Nothing in the database carries it: tables,
