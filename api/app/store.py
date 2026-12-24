@@ -25,6 +25,16 @@ class StoreError(Exception):
     """Supabase could not be reached or answered unexpectedly."""
 
 
+class RpcError(StoreError):
+    """A database function refused the call (or could not be found)."""
+
+    def __init__(self, code: str, message: str, status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
 @dataclass(frozen=True)
 class User:
     id: str
@@ -73,6 +83,31 @@ class Store:
         if response.status_code >= 400:
             raise StoreError(f"Supabase answered {response.status_code} for {path.split('?')[0]}")
         return response
+
+    async def rpc(self, name: str, params: dict | None = None):
+        """Runs a database function with the secret key. A refusal from the
+        function (for example a squad that is full) is raised as RpcError
+        carrying the database's own code and plain-language message."""
+        response = await self._request(
+            "POST",
+            f"/rest/v1/rpc/{name}",
+            headers={**self._server_headers(), "Content-Type": "application/json"},
+            json=params or {},
+        )
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            code = str(body.get("code") or f"HTTP{response.status_code}")
+            message = str(body.get("message") or "The Arena request was refused.")
+            raise RpcError(code, message, response.status_code)
+        if response.status_code == 204 or not response.content:
+            return None
+        try:
+            return response.json()
+        except ValueError as error:
+            raise StoreError("Supabase returned an unreadable Arena response") from error
 
     # --------------------------------------------------------------- users
 

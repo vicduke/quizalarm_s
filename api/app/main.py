@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, StringConstraints
 
-from . import payments, tasks
+from . import arena, payments, tasks
 from .config import Settings
 from .mailer import SmtpMailer, build_router as build_mail_router
 from .providers import NoProviderError, ask
@@ -83,6 +83,7 @@ def create_app(settings: Settings | None = None, http: httpx.AsyncClient | None 
         app.state.settings = settings or Settings.from_env()
         app.state.store = Store(app.state.settings, app.state.http)
         app.state.recent = defaultdict(deque)  # user id -> times of recent calls
+        app.state.arena_recent = defaultdict(deque)
         app.state.pay_sessions = payments.PaySessions()
         app.state.mailer = mailer or SmtpMailer(app.state.settings)
         app.state.mail_tasks = set()  # emails still being sent
@@ -109,21 +110,35 @@ def create_app(settings: Settings | None = None, http: httpx.AsyncClient | None 
         log.error("ai: %s", error)
         return JSONResponse({"detail": "The AI is not available right now. Try again later."}, 503)
 
-    async def current_user(request: Request, authorization: str = Header("")) -> User:
+    async def signed_in(request: Request, authorization: str = Header("")) -> User:
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
             raise HTTPException(401, "Sign in to use AI features.")
         user = await request.app.state.store.user_for_token(token.strip())
         if user is None:
             raise HTTPException(401, "Your sign-in has expired. Sign in again.")
-        # A simple brake on runaway clients, per user.
-        calls = request.app.state.recent[user.id]
+        return user
+
+    def brake(request: Request, bucket: str, user: User, limit: int) -> None:
+        calls = getattr(request.app.state, bucket)[user.id]
         now = time.monotonic()
         while calls and calls[0] < now - 60:
             calls.popleft()
-        if len(calls) >= REQUESTS_PER_MINUTE:
+        if len(calls) >= limit:
             raise HTTPException(429, "Too many requests. Wait a minute and try again.")
         calls.append(now)
+
+    async def current_user(request: Request, authorization: str = Header("")) -> User:
+        user = await signed_in(request, authorization)
+        # A simple brake on runaway clients, per user.
+        brake(request, "recent", user, REQUESTS_PER_MINUTE)
+        return user
+
+    async def arena_user(request: Request, authorization: str = Header("")) -> User:
+        # An Arena challenge opens and answers one question at a time, so it
+        # needs a little more headroom than the AI endpoints (180/min).
+        user = await signed_in(request, authorization)
+        brake(request, "arena_recent", user, 180)
         return user
 
     async def pay_user(request: Request, authorization: str = Header("")) -> User:
@@ -138,6 +153,7 @@ def create_app(settings: Settings | None = None, http: httpx.AsyncClient | None 
 
     Caller = Annotated[User, Depends(current_user)]
     app.include_router(payments.build_router(Depends(current_user), Depends(pay_user)))
+    app.include_router(arena.build_router(Depends(arena_user)))
     app.include_router(build_mail_router(
         Depends(current_user), **({} if mail_gap is None else {"gap_seconds": mail_gap})))
 
