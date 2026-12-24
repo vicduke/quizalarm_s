@@ -30,3 +30,26 @@ create function auth.uid() returns uuid language sql stable as $$
 $$;
 grant usage on schema auth to anon, authenticated, service_role;
 grant execute on function auth.uid() to anon, authenticated, service_role;
+
+-- Stand-in for Supabase Realtime's private-channel permission table.
+create schema realtime;
+create table realtime.messages (
+  id          bigint generated always as identity primary key,
+  topic       text not null,
+  extension   text not null default 'broadcast',
+  payload     jsonb,
+  event       text,
+  private     boolean not null default true,
+  inserted_at timestamptz not null default now()
+);
+alter table realtime.messages enable row level security;
+
+-- The channel being checked by Realtime's RLS policy.
+create function realtime.topic() returns text language sql stable as $$
+  select nullif(current_setting('request.realtime.topic', true), '');
+$$;
+grant usage on schema realtime to anon, authenticated, service_role;
+grant execute on function realtime.topic() to anon, authenticated, service_role;
+grant select on realtime.messages to authenticated;
+grant all on realtime.messages to service_role;
+grant usage, select on all sequences in schema realtime to service_role;
