@@ -1,14 +1,13 @@
 # Brain O' Clock server (quizalarm_s)
 
 Everything behind the Brain O' Clock app ([quiz_alarm](https://github.com/Nowandaz/quiz_alarm)):
-the database design, and (coming next) the admin website and the small API
-that makes AI calls.
+the database, the admin website and the API server.
 
 | Piece | Runs on | Status |
 |---|---|---|
 | Database, accounts, picture storage | Supabase project `zsplxgvizlndnofsokxw` | **Live**: tables, security rules, picture bucket, 70 seed questions and their 10 pictures |
-| API (AI calls through the saved providers in turn, per-user limits) | Azure VM | **Built and tested**, in `api/` (see `docs/API.md`); not deployed yet |
-| Admin website (questions, pictures, accounts, settings, keys) | Runs locally for now; Azure VM later | **Built**, in `admin/` |
+| API (AI calls, Arena rooms/squads/challenges and Realtime hints) | Azure VM, `/brainwake` | **Live**, deployed and tested (see `docs/API.md`) |
+| Admin website (questions, accounts, settings, keys, alarm and Arena reports) | Render, `/soma/` | **Live**, in `admin/` |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit.
 
