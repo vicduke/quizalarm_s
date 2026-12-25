@@ -46,6 +46,9 @@ What each page does:
   7 days (rang, missed, late, by phone model) and the problems people
   reported, each with the diagnostics the app attached and the phone's
   own diary of what happened before.
+- **Arena reports**: reports people sent from Arena live rooms, squads
+  and squad challenges, with an open/all filter and Resolve, Dismiss or
+  Reopen actions. Shows display names only, never emails.
 - **Payments** (owner): income, who paid, what for, how and when, sales
   by plan, and who is on which plan. Plans (names, prices, what they
   offer) and discount codes are under Settings, Plans and codes. See
@@ -98,6 +101,9 @@ supabase/migrations/   the database, in order:
   0022_announcements.sql messages from the team to the app's users
   0023_long_answers.sql  marks, and long answer questions (practice only)
   0024_review_notes.sql  where a question came from and what to check
+  0028_arena.sql         Arena rooms, reports, Realtime channel rules
+  0029_arena_squads.sql  squad challenges, members, notices and boards
+  0030_arena_live_rooms.sql  live-room rooms, questions, players and scoring
 supabase/outlines/     the outline of a unit (sections and topics), as SQL
   0016_one_row_per_phone.sql  a reinstalled app is the same phone, not a new one
 supabase/seed.sql      the app's bundled questions, as rows (generated)

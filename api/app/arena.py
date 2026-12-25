@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 from .store import RpcError, Store, User
@@ -386,6 +386,24 @@ async def _call(store: Store, name: str, **params):
         raise HTTPException(status, error.message)
 
 
+def _room_channel(room_id: str) -> str:
+    return f"arena:room:{room_id}"
+
+
+def _squad_channel(squad_id: str) -> str:
+    return f"arena:squad:{squad_id}"
+
+
+def _user_channel(user_id: str) -> str:
+    return f"arena:user:{user_id}"
+
+
+def _hint(tasks: BackgroundTasks, store: Store, kind: str, *channels: str) -> None:
+    """Queues a refresh hint after the response so Realtime latency never
+    slows down a game action."""
+    tasks.add_task(store.broadcast_hints, kind, list(channels))
+
+
 def build_router(caller) -> APIRouter:
     router = APIRouter(prefix="/v1/arena")
 
@@ -398,17 +416,29 @@ def build_router(caller) -> APIRouter:
         return await _call(request.app.state.store, "arena_list_rooms", actor=user.id)
 
     @router.post("/rooms")
-    async def create_room(body: RoomCreate, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_create_room",
-                           actor=user.id, topics=body.topics, units=body.units,
-                           question_count=body.question_count,
-                           seconds_per_question=body.seconds_per_question,
-                           reveal_mode=body.reveal_mode)
+    async def create_room(body: RoomCreate, request: Request,
+                          background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_create_room",
+                             actor=user.id, topics=body.topics, units=body.units,
+                             question_count=body.question_count,
+                             seconds_per_question=body.seconds_per_question,
+                             reveal_mode=body.reveal_mode)
+        room_id = result["room"]["id"]
+        _hint(background_tasks, store, "room_created",
+              _room_channel(room_id), _user_channel(user.id))
+        return result
 
     @router.post("/rooms/join")
-    async def join_room(body: RoomJoin, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_join_room",
-                           actor=user.id, code=body.code)
+    async def join_room(body: RoomJoin, request: Request,
+                        background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_join_room",
+                             actor=user.id, code=body.code)
+        room_id = result["room"]["id"]
+        _hint(background_tasks, store, "room_joined",
+              _room_channel(room_id), _user_channel(user.id))
+        return result
 
     @router.get("/rooms/{room_id}")
     async def get_room(room_id: UUID, request: Request, user: User = caller):
@@ -421,18 +451,27 @@ def build_router(caller) -> APIRouter:
                            actor=user.id, room=str(room_id))
 
     @router.post("/rooms/{room_id}/start")
-    async def start_room(room_id: UUID, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_start_room",
-                           actor=user.id, room=str(room_id))
+    async def start_room(room_id: UUID, request: Request,
+                         background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_start_room",
+                             actor=user.id, room=str(room_id))
+        _hint(background_tasks, store, "room_started", _room_channel(str(room_id)))
+        return result
 
     @router.post("/rooms/{room_id}/leave")
-    async def leave_room(room_id: UUID, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_leave_room",
-                           actor=user.id, room=str(room_id))
+    async def leave_room(room_id: UUID, request: Request,
+                         background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_leave_room",
+                             actor=user.id, room=str(room_id))
+        _hint(background_tasks, store, "room_left",
+              _room_channel(str(room_id)), _user_channel(user.id))
+        return result
 
     @router.post("/rooms/{room_id}/answer")
     async def answer_room(room_id: UUID, body: RoomAnswer, request: Request,
-                          user: User = caller):
+                          background_tasks: BackgroundTasks, user: User = caller):
         store = request.app.state.store
         key = await _call(store, "arena_room_answer_key",
                           actor=user.id, room=str(room_id),
@@ -446,6 +485,7 @@ def build_router(caller) -> APIRouter:
                              question_id=body.question_id, answer=body.answer,
                              correct=correct,
                              client_answer_id=str(body.client_answer_id))
+        _hint(background_tasks, store, "room_answered", _room_channel(str(room_id)))
         # In reveal-at-end rooms, hide the verdict and key while the game
         # is still running. The database state does the same on reads.
         if (result.get("reveal_mode") == "end"
@@ -469,14 +509,26 @@ def build_router(caller) -> APIRouter:
         return await _call(request.app.state.store, "arena_list_squads", actor=user.id)
 
     @router.post("/squads")
-    async def create_squad(body: SquadCreate, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_create_squad",
-                           actor=user.id, squad_name=body.name, stats=body.ranking_stats)
+    async def create_squad(body: SquadCreate, request: Request,
+                           background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_create_squad",
+                             actor=user.id, squad_name=body.name, stats=body.ranking_stats)
+        squad_id = result["squad"]["id"]
+        _hint(background_tasks, store, "squad_created",
+              _squad_channel(squad_id), _user_channel(user.id))
+        return result
 
     @router.post("/squads/join")
-    async def join_squad(body: SquadJoin, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_join_squad",
-                           actor=user.id, code=body.code)
+    async def join_squad(body: SquadJoin, request: Request,
+                         background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_join_squad",
+                             actor=user.id, code=body.code)
+        squad_id = result["squad"]["id"]
+        _hint(background_tasks, store, "squad_joined",
+              _squad_channel(squad_id), _user_channel(user.id))
+        return result
 
     @router.get("/squads/{squad_id}")
     async def get_squad(squad_id: UUID, request: Request, user: User = caller):
@@ -485,15 +537,25 @@ def build_router(caller) -> APIRouter:
 
     @router.post("/squads/{squad_id}/update")
     async def update_squad(squad_id: UUID, body: SquadUpdate, request: Request,
-                           user: User = caller):
-        return await _call(request.app.state.store, "arena_update_squad",
-                           actor=user.id, squad_id=str(squad_id),
-                           new_name=body.name, new_stats=body.ranking_stats)
+                           background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_update_squad",
+                             actor=user.id, squad_id=str(squad_id),
+                             new_name=body.name, new_stats=body.ranking_stats)
+        _hint(background_tasks, store, "squad_updated", _squad_channel(str(squad_id)))
+        return result
 
     @router.post("/squads/{squad_id}/leave")
-    async def leave_squad(squad_id: UUID, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_leave_squad",
-                           actor=user.id, squad_id=str(squad_id))
+    async def leave_squad(squad_id: UUID, request: Request,
+                          background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_leave_squad",
+                             actor=user.id, squad_id=str(squad_id))
+        channels = [_squad_channel(str(squad_id)), _user_channel(user.id)]
+        if result.get("new_owner_id"):
+            channels.append(_user_channel(str(result["new_owner_id"])))
+        _hint(background_tasks, store, "squad_left", *channels)
+        return result
 
     @router.get("/squads/{squad_id}/board")
     async def squad_board(squad_id: UUID, request: Request, period: str = "week",
@@ -508,19 +570,30 @@ def build_router(caller) -> APIRouter:
 
     @router.post("/squads/{squad_id}/challenges")
     async def propose_challenge(squad_id: UUID, body: ChallengePropose, request: Request,
-                                user: User = caller):
-        return await _call(request.app.state.store, "arena_propose_challenge",
-                           actor=user.id, squad_id=str(squad_id),
-                           topics=body.topics, question_count=body.question_count,
-                           deadline=body.deadline.isoformat())
+                                background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_propose_challenge",
+                             actor=user.id, squad_id=str(squad_id),
+                             topics=body.topics, question_count=body.question_count,
+                             deadline=body.deadline.isoformat())
+        _hint(background_tasks, store, "challenge_proposed",
+              _squad_channel(str(squad_id)), _user_channel(user.id))
+        return result
 
     # --------------------------------------------------------- challenges
     @router.post("/challenges/{challenge_id}/decide")
     async def decide_challenge(challenge_id: UUID, body: ChallengeDecide, request: Request,
-                               user: User = caller):
-        return await _call(request.app.state.store, "arena_decide_challenge",
-                           actor=user.id, challenge_id=str(challenge_id),
-                           approve=body.approve)
+                               background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_decide_challenge",
+                             actor=user.id, challenge_id=str(challenge_id),
+                             approve=body.approve)
+        channels = [_squad_channel(str(result["squad_id"]))]
+        proposer = result.get("proposed_by")
+        if proposer and str(proposer) != user.id:
+            channels.append(_user_channel(str(proposer)))
+        _hint(background_tasks, store, "challenge_decided", *channels)
+        return result
 
     @router.get("/challenges/{challenge_id}")
     async def challenge_board(challenge_id: UUID, request: Request, user: User = caller):
@@ -528,9 +601,17 @@ def build_router(caller) -> APIRouter:
                            actor=user.id, challenge_id=str(challenge_id))
 
     @router.post("/challenges/{challenge_id}/start")
-    async def start_challenge(challenge_id: UUID, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_start_challenge_play",
-                           actor=user.id, challenge=str(challenge_id))
+    async def start_challenge(challenge_id: UUID, request: Request,
+                              background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_start_challenge_play",
+                             actor=user.id, challenge=str(challenge_id))
+        channels = [_user_channel(user.id)]
+        squad_id = (result.get("challenge") or {}).get("squad_id")
+        if squad_id:
+            channels.append(_squad_channel(str(squad_id)))
+        _hint(background_tasks, store, "challenge_started", *channels)
+        return result
 
     @router.get("/challenges/{challenge_id}/question")
     async def next_question(challenge_id: UUID, request: Request, user: User = caller):
@@ -539,7 +620,7 @@ def build_router(caller) -> APIRouter:
 
     @router.post("/challenges/{challenge_id}/answer")
     async def answer_question(challenge_id: UUID, body: ChallengeAnswer, request: Request,
-                              user: User = caller):
+                              background_tasks: BackgroundTasks, user: User = caller):
         store = request.app.state.store
         key = await _call(store, "arena_challenge_answer_key",
                           actor=user.id, challenge=str(challenge_id),
@@ -548,11 +629,13 @@ def build_router(caller) -> APIRouter:
             raise HTTPException(409, "That is not the next question.")
         correct = grade_answer(body.answer, key.get("answer") or "",
                                key.get("alt_answers") or [], key.get("type") or "saq")
-        return await _call(store, "arena_answer_challenge_question",
-                           actor=user.id, challenge=str(challenge_id),
-                           question_id=body.question_id, answer=body.answer,
-                           correct=correct,
-                           client_answer_id=str(body.client_answer_id))
+        result = await _call(store, "arena_answer_challenge_question",
+                             actor=user.id, challenge=str(challenge_id),
+                             question_id=body.question_id, answer=body.answer,
+                             correct=correct,
+                             client_answer_id=str(body.client_answer_id))
+        _hint(background_tasks, store, "challenge_answered", _user_channel(user.id))
+        return result
 
     # ------------------------------------------------------------ notices
     @router.get("/notices")
@@ -560,10 +643,14 @@ def build_router(caller) -> APIRouter:
         return await _call(request.app.state.store, "arena_list_notices", actor=user.id)
 
     @router.post("/notices/read")
-    async def read_notices(body: NoticesRead, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_read_notices",
-                           actor=user.id,
-                           notice_ids=[str(i) for i in body.ids] if body.ids is not None else None)
+    async def read_notices(body: NoticesRead, request: Request,
+                           background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_read_notices",
+                             actor=user.id,
+                             notice_ids=[str(i) for i in body.ids] if body.ids is not None else None)
+        _hint(background_tasks, store, "notices_read", _user_channel(user.id))
+        return result
 
     # ------------------------------------------------- blocks and reports
     @router.get("/blocks")
@@ -571,19 +658,31 @@ def build_router(caller) -> APIRouter:
         return await _call(request.app.state.store, "arena_list_blocks", actor=user.id)
 
     @router.post("/blocks")
-    async def block_user(body: BlockRequest, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_block_user",
-                           actor=user.id, target=str(body.user_id))
+    async def block_user(body: BlockRequest, request: Request,
+                         background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_block_user",
+                             actor=user.id, target=str(body.user_id))
+        _hint(background_tasks, store, "block_added", _user_channel(user.id))
+        return result
 
     @router.post("/blocks/remove")
-    async def unblock_user(body: BlockRequest, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_unblock_user",
-                           actor=user.id, target=str(body.user_id))
+    async def unblock_user(body: BlockRequest, request: Request,
+                           background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_unblock_user",
+                             actor=user.id, target=str(body.user_id))
+        _hint(background_tasks, store, "block_removed", _user_channel(user.id))
+        return result
 
     @router.post("/reports")
-    async def report_user(body: ReportRequest, request: Request, user: User = caller):
-        return await _call(request.app.state.store, "arena_report_user",
-                           actor=user.id, source=body.source, source_id=str(body.source_id),
-                           reported=str(body.user_id), reason=body.reason, note=body.note)
+    async def report_user(body: ReportRequest, request: Request,
+                          background_tasks: BackgroundTasks, user: User = caller):
+        store = request.app.state.store
+        result = await _call(store, "arena_report_user",
+                             actor=user.id, source=body.source, source_id=str(body.source_id),
+                             reported=str(body.user_id), reason=body.reason, note=body.note)
+        _hint(background_tasks, store, "report_submitted", _user_channel(user.id))
+        return result
 
     return router

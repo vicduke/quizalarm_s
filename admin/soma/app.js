@@ -61,6 +61,7 @@ const ICONS = {
   mail: 'M4 6h16v12H4zM4 7l8 6 8-6',
   chart: 'M4 20V4M4 20h16M8 16v-5M12 16V8M16 16v-3',
   lock: 'M6 11h12v9H6zM9 11V8a3 3 0 016 0v3',
+  shield: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4',
 };
 function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -296,6 +297,7 @@ function renderShell() {
         link('messages', 'Messages to users', 'bell'),
         isOwner() && link('emails', 'Emails', 'mail'),
         link('alarms', 'Alarm reports', 'alarm'),
+        link('reports', 'Arena reports', 'shield'),
         isOwner() && link('users', 'Accounts', 'users'),
         isOwner() && link('payments', 'Payments', 'card'),
         isOwner() && link('releases', 'App versions', 'download'),
@@ -316,6 +318,7 @@ function renderShell() {
     messages: () => pageMessages(main),
     emails: () => (isOwner() ? pageEmails(main) : pageDashboard(main)),
     alarms: () => pageAlarms(main),
+    reports: () => pageReports(main),
     users: () => (isOwner() ? pageUsers(main) : pageDashboard(main)),
     payments: () => (isOwner() ? pagePayments(main) : pageDashboard(main)),
     releases: () => (isOwner() ? pageReleases(main) : pageDashboard(main)),
@@ -1124,6 +1127,67 @@ async function pageAlarms(main) {
     h('div', { class: 'section' }, h('h2', {}, 'Reports'), chips, list));
   await drawHealth();
   await drawList();
+}
+
+// -------------------------------------------------------------- Arena reports
+
+const REPORT_SOURCES = { room: 'Live room', squad: 'Squad', challenge: 'Squad challenge' };
+const REPORT_REASONS = {
+  cheating: 'Cheating', abuse: 'Abuse', spam: 'Spam',
+  impersonation: 'Impersonation', other: 'Other',
+};
+const REPORT_STATUSES = {
+  open: ['pill bad', 'Open'],
+  resolved: ['pill ok', 'Resolved'],
+  dismissed: ['pill', 'Dismissed'],
+};
+
+async function pageReports(main) {
+  let onlyOpen = true;
+  const list = h('div', { class: 'list' });
+  const chips = h('div', { class: 'chips', style: 'margin-bottom:12px' });
+
+  const draw = async () => {
+    fill(chips,
+      h('button', { class: onlyOpen ? 'chip on' : 'chip', onclick: () => { onlyOpen = true; attempt(draw); } }, 'Open'),
+      h('button', { class: !onlyOpen ? 'chip on' : 'chip', onclick: () => { onlyOpen = false; attempt(draw); } }, 'All reports'));
+    const reports = ok(await db.rpc('admin_list_reports', { only_open: onlyOpen, max_rows: 200 }));
+    const decide = async (report, decision) => {
+      await attempt(async () => ok(await db.rpc('admin_resolve_report', {
+        report_id: report.id, decision,
+      })), decision === 'open' ? 'Reopened' : decision === 'dismissed' ? 'Dismissed' : 'Resolved');
+      await attempt(draw);
+    };
+    fill(list, reports.map((r) => {
+      const [statusClass, statusLabel] = REPORT_STATUSES[r.status] || ['pill', r.status];
+      const source = REPORT_SOURCES[r.source] || r.source || 'Arena';
+      const sourceId = r.source_id ? String(r.source_id) : '';
+      return h('div', { class: r.status === 'open' ? 'card' : 'card gone' },
+        h('div', { class: 'row' },
+          h('div', { class: 'grow' },
+            h('div', { class: 'row' },
+              h('h3', {}, REPORT_REASONS[r.reason] || r.reason || 'Report'),
+              h('span', { class: statusClass }, statusLabel),
+              h('span', { class: 'pill' }, source)),
+            h('div', { class: 'muted small', style: 'margin-top:4px' },
+              `${whenExactly(r.created_at)}  \u00b7  ${r.reporter_name || 'Learner'} reported ${r.reported_name || 'Learner'}`),
+            sourceId && h('div', { class: 'muted small', title: sourceId },
+              `${source} ${sourceId.slice(0, 8)}${sourceId.length > 8 ? '\u2026' : ''}`),
+            r.note && h('div', { class: 'explain', style: 'margin-top:8px' }, `"${r.note}"`)),
+          r.status === 'open'
+            ? [
+              h('button', { class: 'primary', onclick: () => decide(r, 'resolved') }, 'Resolve'),
+              h('button', { title: 'Close without action', onclick: () => decide(r, 'dismissed') }, 'Dismiss'),
+            ]
+            : h('button', { onclick: () => decide(r, 'open') }, 'Reopen')));
+    }), reports.length === 0 && h('div', { class: 'card center muted' },
+      onlyOpen ? 'No open Arena reports.' : 'No Arena reports yet.'));
+  };
+
+  fill(main,
+    pageHead('Arena reports', 'Reports people sent from Arena rooms, squads and challenges. Names only; emails are not shown.'),
+    chips, list);
+  await draw();
 }
 
 // --------------------------------------------------------------- statistics

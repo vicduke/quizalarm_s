@@ -139,6 +139,11 @@
     { id: 1, created_at: ago(4000), paid_at: ago(3998), email: 'amina@example.com', tier: 'pro', tier_name: 'Pro', plan: 'month', days: 30, amount: 30000, full_amount: 30000, code: null, currency: 'KES', status: 'paid', channel: 'mobile_money', note: '', reference: 'bw_0c77de19b5' },
   ];
 
+  const arenaReports = [
+    { id: '10000000-0000-4000-8000-000000000001', created_at: ago(35), source: 'room', source_id: '20000000-0000-4000-8000-000000000001', reason: 'cheating', note: 'Kept answering before the timer finished.', status: 'open', reporter_id: 'u2', reporter_name: 'Amina', reported_id: 'u3', reported_name: 'Brian' },
+    { id: '10000000-0000-4000-8000-000000000002', created_at: ago(180), source: 'squad', source_id: '20000000-0000-4000-8000-000000000002', reason: 'spam', note: 'Posting the same challenge every day.', status: 'open', reporter_id: 'u4', reporter_name: 'Chao', reported_id: 'u2', reported_name: 'Amina' },
+    { id: '10000000-0000-4000-8000-000000000003', created_at: days(3), source: 'challenge', source_id: '20000000-0000-4000-8000-000000000003', reason: 'abuse', note: '', status: 'dismissed', reporter_id: 'u3', reporter_name: 'Brian', reported_id: 'u4', reported_name: 'Chao' },
+  ];
   const flags = [
     { id: 'f1', created_at: days(0.2), status: 'open', reason: 'wrong_answer', note: 'Atenolol is beta-1 selective, so B should be accepted too.', email: 'amina@example.com', question_id: 'q-cvs-3', question_text: 'Which of these is a non-selective beta blocker?', in_bank: true, topic_id: 'pharmacology-cvs', topic: 'Cardiovascular drugs', unit_id: 'pharmacology', unit: 'Pharmacology', current_text: 'Which of these is a non-selective beta blocker?', current_answer: 'Propranolol', others: 2 },
     { id: 'f2', created_at: days(1), status: 'open', reason: 'typo', note: '', email: 'brian@example.com', question_id: 'q-ans-7', question_text: 'Wich receptor does atropine block?', in_bank: true, topic_id: 'pharmacology-ans', topic: 'Autonomic nervous system', unit_id: 'pharmacology', unit: 'Pharmacology', current_text: 'Which receptor does atropine block?', current_answer: 'Muscarinic', others: 0 },
@@ -167,6 +172,16 @@
     },
     admin_list_flags: ({ only_open }) => flags.filter((f) => !only_open || f.status === 'open').map((f) => ({ ...f })),
     admin_resolve_flag: ({ flag, resolved }) => { flags.find((f) => f.id === flag).status = resolved ? 'resolved' : 'open'; return 1; },
+    admin_list_reports: ({ only_open = true, max_rows = 100 } = {}) => arenaReports
+      .filter((r) => !only_open || r.status === 'open')
+      .slice(0, Math.min(Math.max(Number(max_rows) || 100, 1), 500))
+      .map((r) => ({ ...r })),
+    admin_resolve_report: ({ report_id, decision = 'resolved' } = {}) => {
+      if (!['open', 'resolved', 'dismissed'].includes(decision)) throw new Error('Unknown report decision.');
+      const report = arenaReports.find((r) => r.id === report_id);
+      if (!report) throw new Error('No such report.');
+      report.status = decision;
+    },
     admin_list_payments: () => payRows,
     admin_payment_totals: () => ({ paid: 4, pending: 1, failed: 0, buyers: 4, premium_users: 5, expiring_soon: 1,
       income: [{ currency: 'KES', amount: 320000, payments: 3 }],

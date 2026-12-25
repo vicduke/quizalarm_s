@@ -48,6 +48,9 @@ class ArenaWorld(World):
         self.room_answers: dict[tuple[str, str], list[dict]] = {}
         self.next_room_code = 0
         self.rpc_calls: list[tuple[str, dict]] = []
+        self.broadcasts: list[dict] = []
+        self.broadcast_headers: list[dict] = []
+        self.broadcast_status = 200
         self.next_code = 0
 
     # ----------------------------------------------------------- helpers
@@ -729,6 +732,18 @@ class ArenaWorld(World):
         return httpx.Response(200, json={})
 
     def supabase(self, request: httpx.Request, path: str) -> httpx.Response:
+        if path == "/realtime/v1/api/broadcast":
+            assert request.headers["apikey"] == "secret-key"
+            assert request.headers["authorization"] == "Bearer secret-key"
+            assert request.headers["content-type"] == "application/json"
+            self.broadcast_headers.append(dict(request.headers))
+            if self.broadcast_status == -1:
+                raise httpx.ConnectError("broadcast down")
+            if self.broadcast_status >= 400:
+                return httpx.Response(self.broadcast_status, json={"message": "down"})
+            messages = json.loads(request.content)["messages"]
+            self.broadcasts.extend(messages)
+            return httpx.Response(200, json={"ok": True})
         if path.startswith("/rest/v1/rpc/"):
             name = path.removeprefix("/rest/v1/rpc/")
             body = json.loads(request.content) if request.content else {}
@@ -1108,3 +1123,196 @@ def test_live_room_input_validation_and_missing_room(client):
     assert client.post("/v1/arena/rooms", headers=auth("rich"), json={
         "topics": ["arena-tg"], "question_count": 51,
         "seconds_per_question": 30, "reveal_mode": "each"}).status_code == 422
+
+
+# ------------------------------------------------------------- hints
+def _hint_pairs(messages: list[dict]) -> set[tuple[str, str]]:
+    return {(m["payload"]["kind"], m["topic"]) for m in messages}
+
+
+def _assert_hint_shape(messages: list[dict]) -> None:
+    assert messages
+    for message in messages:
+        assert set(message) == {"topic", "event", "payload", "private"}
+        assert message["event"] == "hint" and message["private"] is True
+        assert set(message["payload"]) == {"kind", "at"}
+        assert datetime.fromisoformat(message["payload"]["at"]).tzinfo is not None
+        # Refresh hints carry no answers, question text or account details.
+        text = json.dumps(message).lower()
+        assert "@" not in text and "adrenaline" not in text and "atenolol" not in text
+
+
+def test_live_room_mutations_broadcast_private_refresh_hints(client, arena):
+    created = client.post("/v1/arena/rooms", headers=auth("rich"), json={
+        "topics": ["arena-tg"], "question_count": 2,
+        "seconds_per_question": 30, "reveal_mode": "each"})
+    assert created.status_code == 200, created.text
+    rid = created.json()["room"]["id"]
+    assert _hint_pairs(arena.broadcasts) == {
+        ("room_created", f"arena:room:{rid}"),
+        ("room_created", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    joined = client.post("/v1/arena/rooms/join", headers=auth("good"),
+                         json={"code": created.json()["room"]["code"]})
+    assert joined.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("room_joined", f"arena:room:{rid}"),
+        ("room_joined", f"arena:user:{U1}"),
+    }
+
+    before = len(arena.broadcasts)
+    started = client.post(f"/v1/arena/rooms/{rid}/start", headers=auth("rich"))
+    assert started.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("room_started", f"arena:room:{rid}"),
+    }
+
+    before = len(arena.broadcasts)
+    question_id = started.json()["question"]["id"]
+    answer = client.post(f"/v1/arena/rooms/{rid}/answer", headers=auth("good"), json={
+        "question_id": question_id, "answer": "wrong",
+        "client_answer_id": str(uuid.uuid4())})
+    assert answer.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("room_answered", f"arena:room:{rid}"),
+    }
+
+    before = len(arena.broadcasts)
+    left = client.post(f"/v1/arena/rooms/{rid}/leave", headers=auth("good"))
+    assert left.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("room_left", f"arena:room:{rid}"),
+        ("room_left", f"arena:user:{U1}"),
+    }
+
+    before = len(arena.broadcasts)
+    ended = client.post(f"/v1/arena/rooms/{rid}/leave", headers=auth("rich"))
+    assert ended.status_code == 200 and ended.json()["room_ended"] is True
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("room_left", f"arena:room:{rid}"),
+        ("room_left", f"arena:user:{U2}"),
+    }
+    _assert_hint_shape(arena.broadcasts)
+    assert all(h["apikey"] == "secret-key" for h in arena.broadcast_headers)
+
+
+def test_squad_and_challenge_mutations_broadcast_private_refresh_hints(client, arena):
+    created = client.post("/v1/arena/squads", headers=auth("good"),
+                          json={"name": "Hints"}).json()
+    sid = created["squad"]["id"]
+    assert _hint_pairs(arena.broadcasts) == {
+        ("squad_created", f"arena:squad:{sid}"),
+        ("squad_created", f"arena:user:{U1}"),
+    }
+
+    before = len(arena.broadcasts)
+    joined = client.post("/v1/arena/squads/join", headers=auth("rich"),
+                         json={"code": created["squad"]["invite_code"]})
+    assert joined.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("squad_joined", f"arena:squad:{sid}"),
+        ("squad_joined", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    client.post(f"/v1/arena/squads/{sid}/update", headers=auth("good"),
+                json={"name": "Hints Two"})
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("squad_updated", f"arena:squad:{sid}"),
+    }
+
+    before = len(arena.broadcasts)
+    proposed = client.post(f"/v1/arena/squads/{sid}/challenges", headers=auth("rich"),
+                           json={"topics": ["arena-tg"], "question_count": 2,
+                                 "deadline": future()}).json()
+    cid = proposed["id"]
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("challenge_proposed", f"arena:squad:{sid}"),
+        ("challenge_proposed", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    decided = client.post(f"/v1/arena/challenges/{cid}/decide", headers=auth("good"),
+                          json={"approve": True})
+    assert decided.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("challenge_decided", f"arena:squad:{sid}"),
+        ("challenge_decided", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    started = client.post(f"/v1/arena/challenges/{cid}/start", headers=auth("rich"))
+    assert started.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("challenge_started", f"arena:squad:{sid}"),
+        ("challenge_started", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    question = client.get(f"/v1/arena/challenges/{cid}/question", headers=auth("rich")).json()
+    answered = client.post(f"/v1/arena/challenges/{cid}/answer", headers=auth("rich"), json={
+        "question_id": question["question"]["id"], "answer": "wrong",
+        "client_answer_id": str(uuid.uuid4())})
+    assert answered.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("challenge_answered", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    client.post("/v1/arena/notices/read", headers=auth("rich"), json={})
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("notices_read", f"arena:user:{U2}"),
+    }
+
+    before = len(arena.broadcasts)
+    client.post("/v1/arena/blocks", headers=auth("good"), json={"user_id": U2})
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("block_added", f"arena:user:{U1}"),
+    }
+
+    before = len(arena.broadcasts)
+    client.post("/v1/arena/blocks/remove", headers=auth("good"), json={"user_id": U2})
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("block_removed", f"arena:user:{U1}"),
+    }
+
+    before = len(arena.broadcasts)
+    reported = client.post("/v1/arena/reports", headers=auth("good"), json={
+        "source": "squad", "source_id": sid, "user_id": U2,
+        "reason": "spam", "note": "lots of messages"})
+    assert reported.status_code == 200
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("report_submitted", f"arena:user:{U1}"),
+    }
+
+    before = len(arena.broadcasts)
+    left = client.post(f"/v1/arena/squads/{sid}/leave", headers=auth("good"))
+    assert left.status_code == 200 and left.json()["new_owner_id"] == U2
+    assert _hint_pairs(arena.broadcasts[before:]) == {
+        ("squad_left", f"arena:squad:{sid}"),
+        ("squad_left", f"arena:user:{U1}"),
+        ("squad_left", f"arena:user:{U2}"),
+    }
+    _assert_hint_shape(arena.broadcasts)
+
+
+def test_a_broadcast_failure_never_fails_the_arena_change(client, arena, caplog):
+    import logging
+    arena.broadcast_status = 503
+    with caplog.at_level(logging.WARNING, logger="brainwake.store"):
+        created = client.post("/v1/arena/squads", headers=auth("good"),
+                              json={"name": "Still saved"})
+        assert created.status_code == 200
+        assert created.json()["squad"]["name"] == "Still saved"
+        assert arena.broadcasts == []
+        arena.broadcast_status = -1
+        other = client.post("/v1/arena/squads", headers=auth("good"),
+                            json={"name": "Also saved"})
+        assert other.status_code == 200
+        assert other.json()["squad"]["name"] == "Also saved"
+    warnings = [r.getMessage() for r in caplog.records
+                if r.name == "brainwake.store" and r.levelname == "WARNING"]
+    assert any("squad_created" in w and "503" in w for w in warnings)
+    assert any("squad_created" in w and "StoreError" in w for w in warnings)

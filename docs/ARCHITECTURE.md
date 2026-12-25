@@ -125,7 +125,9 @@ Arena adds one bottom-navigation tab with two inner tabs:
   database measures elapsed time and computes points.
 - Only `display_name` is shown. Email addresses, plans and raw answers are
   never returned in Arena payloads. Members can report/block others; admins
-  review reports with `admin_list_reports()` / `admin_resolve_report()`.
+  review reports in the Soma admin site's **Arena reports** page (open/all
+  filter, Resolve, Dismiss, Reopen) using `admin_list_reports()` /
+  `admin_resolve_report()`; the page shows display names, never emails.
 
 ### Scoring and limits (all from `app_config`, not hard-coded in the app)
 
@@ -182,6 +184,15 @@ Arena adds one bottom-navigation tab with two inner tabs:
   container on the shared Azure VM); if the app grows past the connection
   or message limits, Supabase Pro is a flat monthly upgrade rather than
   per-message billing. Check current Supabase pricing before launch.
+- After each successful Arena mutation the API queues a best-effort hint
+  broadcast (`Store.broadcast_hints()` as a FastAPI background task). It
+  posts private Broadcast message(s) to `/realtime/v1/api/broadcast` with
+  the API server's service-role key. Message payloads are only
+  `{"kind", "at"}` refresh hints on `arena:room:<id>`, `arena:squad:<id>`
+  and/or `arena:user:<id>`; they never contain question text, answers,
+  scores or account details. Delivery uses a short timeout and a failed
+  broadcast only logs a warning: the saved Arena change still succeeds and
+  screens still refresh through polling.
 - Lazy cleanup (`arena_cleanup()`, plus deadline checks in the API RPCs)
   expires stale lobbies, live games and challenges and deletes retained
   rooms so unused data does not accumulate.
@@ -237,18 +248,16 @@ Arena adds one bottom-navigation tab with two inner tabs:
   endpoints, Flutter `ArenaClient`/`ArenaRealtime`, Arena UI widget flows,
   and local-bank exclusion.
 - Verified against the live Supabase project with
-  `tools/arena_live_e2e.py` (53 checks, disposable accounts cleaned up
+  `tools/arena_live_e2e.py` (56 checks, disposable accounts cleaned up
   afterwards): password sign-in/JWTs, app_config status and plan gating,
   live room create/join/start/timed answers/scoring/ranking/reveal-end/
   leave/cancel, squads/join/blocks/boards/proposals/approval/rejection/
   notices/async challenge play/premium plan lapse/expiry/handover,
   reports, display-name privacy (no email leaks), and private Realtime
   channel authorization plus Broadcast delivery for `arena:user`,
-  `arena:room` and `arena:squad`. The live test sends the Broadcast hints
-  with the service-role test key: the Arena API routes do not yet emit
-  those hints themselves, so screens currently refresh through their
-  polling fallback. The schema, RLS and client subscriptions are ready for
-  a server-side hint broadcaster to be added later.
+  `arena:room` and `arena:squad`. It also verifies that API mutations
+  themselves broadcast private `{"kind", "at"}` hints on those channels
+  and that authorized subscribers receive them.
 
 ## Naming
 

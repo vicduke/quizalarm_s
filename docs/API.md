@@ -66,6 +66,14 @@ Arena responses contain display names only, never email addresses or
 account plans. The server marks answers; the phone never receives a
 question's answer key until it has answered that question.
 
+After a successful Arena change the API also queues best-effort private
+Realtime Broadcast refresh hints (`{"kind", "at"}` only, never question,
+answer, score or account data) on the relevant `arena:room:<id>`,
+`arena:squad:<id>` and/or `arena:user:<id>` channel(s). A broadcast
+timeout or failure only logs a warning and never fails the request; the
+Flutter client treats hints as fetch triggers and keeps polling as a
+fallback.
+
 ## Rules it applies
 
 - **Sign-in.** The token is checked with Supabase (remembered for a minute).
@@ -91,7 +99,7 @@ question's answer key until it has answered that question.
 ```
 cd api
 pip install -r requirements-dev.txt
-python -m pytest                 # 70 tests, no network needed
+python -m pytest                 # 73 tests, no network needed
 copy .env.example .env           # then fill in the three values
 uvicorn app.main:app --factory --env-file .env --port 8100
 ```

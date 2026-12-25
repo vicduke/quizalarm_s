@@ -6,6 +6,7 @@ here is deliberately narrow.
 """
 
 import hashlib
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,8 @@ from datetime import datetime, timezone
 import httpx
 
 from .config import Settings
+
+log = logging.getLogger("brainwake.store")
 
 CACHE_SECONDS = 60
 # Kinds of AI call that count towards the daily limit. Grading a typed
@@ -69,9 +72,10 @@ class Store:
         return {"apikey": key, "Authorization": f"Bearer {key}"}
 
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
+        timeout = kwargs.pop("timeout", 10)
         try:
             response = await self._http.request(
-                method, f"{self._s.supabase_url}{path}", timeout=10, **kwargs
+                method, f"{self._s.supabase_url}{path}", timeout=timeout, **kwargs
             )
         except httpx.HTTPError as error:
             raise StoreError(f"Supabase unreachable: {type(error).__name__}") from error
@@ -108,6 +112,37 @@ class Store:
             return response.json()
         except ValueError as error:
             raise StoreError("Supabase returned an unreadable Arena response") from error
+
+    async def broadcast_hints(self, kind: str, channels: list[str]) -> None:
+        """Sends private Realtime refresh hints after an Arena change.
+
+        Best effort only: callers have already saved the change, so a
+        Realtime outage must never fail the request. Payloads contain only
+        a fixed kind and timestamp; channel names identify the room, squad
+        or user. Never send question text, answers, scores or emails here.
+        """
+        topics = [channel for channel in dict.fromkeys(channels) if channel]
+        if not topics:
+            return
+        payload = {
+            "kind": kind,
+            "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        }
+        messages = [{
+            "topic": channel, "event": "hint", "payload": payload,
+            "private": True,
+        } for channel in topics]
+        try:
+            response = await self._request(
+                "POST", "/realtime/v1/api/broadcast", timeout=4.0,
+                headers={**self._server_headers(), "Content-Type": "application/json"},
+                json={"messages": messages},
+            )
+            if response.status_code not in (200, 202):
+                log.warning("Realtime hint %s skipped: Supabase answered %s",
+                            kind, response.status_code)
+        except Exception as error:  # best effort after a successful change
+            log.warning("Realtime hint %s skipped: %s", kind, type(error).__name__)
 
     # --------------------------------------------------------------- users
 

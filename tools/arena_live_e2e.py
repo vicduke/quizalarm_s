@@ -13,8 +13,9 @@ signs them in with passwords, calls the FastAPI routes through TestClient
     scoring, premium challenge staying playable after the owner's plan
     lapses, expiry, leaving/handover and stats removal);
   * reports and display-name-only privacy (emails never appear);
-  * private Realtime Broadcast channel authorization + delivery for
-    arena:user:<id>, arena:room:<id> and arena:squad:<id>.
+  * private Realtime Broadcast channel authorization + direct delivery, and
+    API-originated private hints on arena:user:<id>, arena:room:<id> and
+    arena:squad:<id> with minimal payloads.
 
 Everything it creates is deleted in a finally block, and the script checks
 that the disposable accounts, rooms, squads and reports are gone.
@@ -67,6 +68,11 @@ from app.main import create_app  # noqa: E402
 PAID_TOPIC = "path-introduction-to-haematology"
 FREE_TOPIC = "path-overview-of-the-immune-response"
 PAID_TOPIC_2 = "path-general-neoplasia"
+
+# Live-room questions need generous time here because TestClient waits for
+# each request's background Realtime broadcast, and the real Supabase
+# broadcast API can take a few seconds round-trip from the test machine.
+LIVE_SECONDS = 25
 
 STATUS_KEYS = {
     "can_host", "premium_questions", "room_max_players", "max_live_rooms",
@@ -360,6 +366,36 @@ def realtime_case(direct: Direct, ws_url: str, publishable: str, *,
             sub.close()
 
 
+def api_hint_case(ws_url: str, publishable: str, *,
+                  label: str, channel: str,
+                  subscriptions: list[tuple[str, str]],
+                  trigger,
+                  kind: str) -> None:
+    """Checks that an Arena API mutation broadcasts the private hint itself."""
+    opened: list[RealtimeSub] = []
+    try:
+        subs = []
+        for who, token in subscriptions:
+            sub = RealtimeSub(ws_url, publishable, token, f"{label}:{who}")
+            opened.append(sub)
+            reply = sub.join(channel)
+            assert reply.get("status") == "ok", (
+                f"{label}: subscriber {who} was refused: {reply}")
+            subs.append(sub)
+        trigger()
+        for sub in subs:
+            message = sub.expect_hint(channel, kind)
+            outer = message.get("payload") or {}
+            hint = outer.get("payload") or {}
+            assert set(hint) == {"kind", "at"}, (
+                f"{label}: API hint payload was not minimal: {message}")
+            assert datetime.fromisoformat(hint["at"]).tzinfo is not None, hint
+        ok(f"API broadcast {kind} on {channel} reached {len(subs)} subscriber(s)")
+    finally:
+        for sub in opened:
+            sub.close()
+
+
 # ----------------------------------------------------------------------- helpers
 
 def expected_live_points(elapsed_ms: int, seconds: int) -> int:
@@ -541,6 +577,14 @@ def run() -> None:
                 allowed=[("host", host)],
                 denied=[("free-a", free_a)],
             )
+            api_hint_case(
+                ws_url, publishable,
+                label="API user hint", channel=f"arena:user:{host_id}",
+                subscriptions=[("host", host)],
+                trigger=lambda: api.post("/v1/arena/notices/read", token=host,
+                                         json_body={}),
+                kind="notices_read",
+            )
 
             # ------------------------------------------------------ live rooms
             stage("Live rooms (Challenge)")
@@ -552,7 +596,7 @@ def run() -> None:
 
             created = api.post("/v1/arena/rooms", token=host, json_body={
                 "topics": [PAID_TOPIC], "question_count": 2,
-                "seconds_per_question": 10, "reveal_mode": "each",
+                "seconds_per_question": LIVE_SECONDS, "reveal_mode": "each",
             })
             room1 = created["room"]
             rid1, code1 = room1["id"], room1["code"]
@@ -583,9 +627,19 @@ def run() -> None:
                 allowed=[("host", host), ("free-a", free_a)],
                 denied=[("free-b", free_b)],
             )
+            joined_b_box: dict = {}
+            def join_room_b() -> None:
+                joined_b_box["data"] = api.post(
+                    "/v1/arena/rooms/join", token=free_b, json_body={"code": code1})
+            api_hint_case(
+                ws_url, publishable,
+                label="API room hint", channel=f"arena:room:{rid1}",
+                subscriptions=[("host", host), ("free-a", free_a)],
+                trigger=join_room_b,
+                kind="room_joined",
+            )
 
-            joined_b = api.post("/v1/arena/rooms/join", token=free_b,
-                                json_body={"code": code1})
+            joined_b = joined_b_box["data"]
             assert len(joined_b["players"]) == 3
             ok("third free player joined the lobby")
 
@@ -630,7 +684,7 @@ def run() -> None:
             assert ans_a1["reveal_mode"] == "each"
             points_a1 = ans_a1["answer"]["points"]
             assert points_a1 == expected_live_points(
-                ans_a1["answer"]["elapsed_ms"], 10), ans_a1
+                ans_a1["answer"]["elapsed_ms"], LIVE_SECONDS), ans_a1
             assert 1000 <= points_a1 <= 1500
             api.post(f"/v1/arena/rooms/{rid1}/answer", token=free_a, json_body={
                 "question_id": qid1, "answer": key1["answer"],
@@ -666,8 +720,8 @@ def run() -> None:
             assert retry_a1["answer"] == ans_a1["answer"]
             ok("live answer retry is idempotent")
 
-            # Wait for the next live question (10s + 1s network grace).
-            deadline = time.monotonic() + 20
+            # Wait for the next live question (LIVE_SECONDS + 1s network grace).
+            deadline = time.monotonic() + LIVE_SECONDS + 18
             q2_payload = None
             while time.monotonic() < deadline:
                 current = api.get(f"/v1/arena/rooms/{rid1}", token=free_a)
@@ -692,7 +746,7 @@ def run() -> None:
             assert ans_a2["answer"]["correct"] is True
             points_a2 = ans_a2["answer"]["points"]
             assert points_a2 == expected_live_points(
-                ans_a2["answer"]["elapsed_ms"], 10), ans_a2
+                ans_a2["answer"]["elapsed_ms"], LIVE_SECONDS), ans_a2
             assert 1000 <= points_a2 <= 1500
             assert ans_a2["finished"] is False
             ans_host2 = api.post(f"/v1/arena/rooms/{rid1}/answer", token=host,
@@ -703,8 +757,8 @@ def run() -> None:
             assert ans_host2["answer"]["points"] == 0
             ok(f"free_a scored {points_a2} on Q2; host answered wrong for 0")
 
-            # Wait for the room to finish (2 questions * 10s + 1s grace).
-            deadline = time.monotonic() + 16
+            # Wait for the room to finish (2 questions * LIVE_SECONDS + grace).
+            deadline = time.monotonic() + LIVE_SECONDS + 18
             finished = None
             while time.monotonic() < deadline:
                 current = api.get(f"/v1/arena/rooms/{rid1}", token=free_a)
@@ -744,7 +798,7 @@ def run() -> None:
             stage("Reveal-at-end room and host cancellation")
             created_end = api.post("/v1/arena/rooms", token=host, json_body={
                 "topics": [FREE_TOPIC], "question_count": 1,
-                "seconds_per_question": 10, "reveal_mode": "end",
+                "seconds_per_question": LIVE_SECONDS, "reveal_mode": "end",
             })
             room2 = created_end["room"]
             rid2, code2 = room2["id"], room2["code"]
@@ -783,7 +837,7 @@ def run() -> None:
             assert live_end["results"] == []
             ok("reveal-at-end hides verdict, key and scores while playing (incl. retry)")
 
-            deadline = time.monotonic() + 14
+            deadline = time.monotonic() + LIVE_SECONDS + 18
             finished_end = None
             while time.monotonic() < deadline:
                 current = api.get(f"/v1/arena/rooms/{rid2}", token=free_a)
@@ -807,7 +861,7 @@ def run() -> None:
 
             created_cancel = api.post("/v1/arena/rooms", token=host, json_body={
                 "topics": [FREE_TOPIC], "question_count": 1,
-                "seconds_per_question": 10, "reveal_mode": "each",
+                "seconds_per_question": LIVE_SECONDS, "reveal_mode": "each",
             })
             rid3 = created_cancel["room"]["id"]
             room_ids.append(rid3)
@@ -860,9 +914,20 @@ def run() -> None:
             api.post(f"/v1/arena/squads/{sid}/update", token=free_a,
                      json_body={"name": "Hijacked"}, status=403,
                      contains="Only the squad owner")
-            changed = api.post(f"/v1/arena/squads/{sid}/update", token=host,
-                               json_body={"name": "Arena Owls",
-                                          "ranking_stats": ["accuracy", "active_days"]})
+            changed_box: dict = {}
+            def rename_squad() -> None:
+                changed_box["data"] = api.post(
+                    f"/v1/arena/squads/{sid}/update", token=host,
+                    json_body={"name": "Arena Owls",
+                               "ranking_stats": ["accuracy", "active_days"]})
+            api_hint_case(
+                ws_url, publishable,
+                label="API squad hint", channel=f"arena:squad:{sid}",
+                subscriptions=[("host", host), ("free-a", free_a)],
+                trigger=rename_squad,
+                kind="squad_updated",
+            )
+            changed = changed_box["data"]
             assert changed["squad"]["name"] == "Arena Owls"
             assert changed["squad"]["ranking_stats"] == ["accuracy", "active_days"]
             ok("only the owner can rename/rank a squad")
